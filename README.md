@@ -246,6 +246,95 @@ In order to see which tests are going to be run, without actually executing them
 $ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} -e DRY_RUN=true ${OCP_VIRT_VALIDATION_IMAGE} generate
 ```
 
+### Windows Testing (Optional)
+
+The validation checkup supports optional Windows VM testing. There are two options:
+
+**Note:** Both options below require **internet access** (connected cluster). For disconnected environments, provide your own pre-built Windows golden image (BYOI) with SSH and guest agent pre-installed. See [`disconnected/README.md`](disconnected/README.md) for details.
+
+#### Option 1: Customer-Managed (Apply Manifest)
+
+A ready-to-use manifest is provided that creates a Windows Server 2022 golden image from scratch using a Tekton pipeline. It includes namespace, RBAC, sysprep configuration, and a PipelineRun — single `oc apply`, full automation.
+
+**Prerequisites:**
+- **OpenShift Pipelines operator** must be installed
+- **cluster-admin** access (for privileged SCC assignment)
+- **Internet access** to download the Windows ISO and fetch the pipeline from Artifact Hub
+- **Sufficient storage** (~64GB recommended for the Windows image)
+
+**Setup:**
+
+1. Apply the manifest:
+```bash
+oc apply -f manifests/windows/golden-image.yaml
+```
+2. Wait for the pipeline to complete (~1-2 hours):
+```bash
+oc get pipelinerun -n validation-os-images -w
+```
+3. Verify the DataSource is Ready:
+```bash
+oc get datasource win2k22 -n validation-os-images -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+```
+4. Run the tool normally (no `ACCEPT_WINDOWS_EULA` needed):
+```bash
+podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} ${OCP_VIRT_VALIDATION_IMAGE} generate | oc apply -f -
+```
+
+The tool detects the existing DataSource and runs Windows tests automatically. After tests complete, **nothing is deleted** — your resources remain for future runs.
+
+The manifest also includes a commented-out alternative (Method 2) for users who already have a prepared Windows image and want to import via HTTP, registry, or upload.
+
+See [`manifests/windows/golden-image.yaml`](manifests/windows/golden-image.yaml) for full details and image requirements.
+
+#### Option 2: Automated (Tool Creates Everything)
+
+The tool downloads a Windows Server 2022 ISO, runs a Tekton pipeline to install it, and creates all resources. Everything is cleaned up after tests finish.
+
+**Prerequisites:**
+- **OpenShift Pipelines operator** must be installed
+- **Internet access** to download the ISO and fetch the pipeline from Artifact Hub
+- **Sufficient storage** (~64GB recommended)
+- **`STORAGE_CLASS`** set to a valid storage class
+
+**Usage:**
+```bash
+$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} \
+    -e ACCEPT_WINDOWS_EULA=true \
+    -e STORAGE_CLASS=<your-storage-class> \
+    ${OCP_VIRT_VALIDATION_IMAGE} generate
+```
+
+**Note:** By setting `ACCEPT_WINDOWS_EULA=true`, you acknowledge acceptance of Microsoft's End User License Agreement for Windows.
+
+**Optional Parameters:**
+
+| Environment Variable | Description | Default |
+|---------------------|-------------|---------|
+| `ACCEPT_WINDOWS_EULA` | Enable Windows testing (must be `true` to enable) | `false` |
+| `WIN_IMAGE_DOWNLOAD_URL` | Custom Windows Server 2022 ISO download URL | Default Microsoft URL |
+| `TEKTON_PIPELINE_VERSION` | Version of the `windows-efi-installer` pipeline (pinned; override only after validating images exist) | `v4.21.0` |
+
+Example with custom ISO URL:
+```bash
+$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} \
+    -e ACCEPT_WINDOWS_EULA=true \
+    -e STORAGE_CLASS=<your-storage-class> \
+    -e WIN_IMAGE_DOWNLOAD_URL="https://my-internal-server/SERVER_EVAL_x64FRE_en-us.iso" \
+    ${OCP_VIRT_VALIDATION_IMAGE} generate
+```
+
+**How It Works:**
+1. The checkup verifies that the OpenShift Pipelines operator is installed
+2. Creates the `validation-os-images` namespace, RBAC, and runs the `windows-efi-installer` Tekton pipeline
+3. The pipeline downloads the ISO and installs Windows Server 2022 with OpenSSH, QEMU guest agent, and firewall disabled
+4. A DataSource (`win2k22`) is created backed by the output PVC
+5. A temporary VM (`win-ssh-verify-*`) boots from the golden image to verify SSH (port 22) is reachable. If verification fails the entire checkup aborts — check `C:\post-update.log` inside the golden image for diagnosis.
+6. The tier2 test suite runs tests matching `@pytest.mark.conformance`; when no golden image is available, tests with `@pytest.mark.windows` are excluded
+7. After tests complete, the entire `validation-os-images` namespace is deleted
+
+**Note:** The initial Windows image creation takes approximately 1-2 hours (up to 3 hours on slow networks).
+
 ## Disconnected Environments
 The validation checkup can be run on disconnected (air-gapped) OpenShift clusters by mirroring the required test images to an accessible registry and configuring mirror sets (ITMS + IDMS). No changes to the checkup configuration are needed -- mirror sets transparently redirect image pulls at the CRI-O level.
 
