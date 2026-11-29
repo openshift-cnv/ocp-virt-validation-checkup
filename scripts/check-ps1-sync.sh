@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-MANIFEST="manifests/windows/golden-image.yaml"
+MANIFEST="manifests/windows/golden-image-pipeline.yaml"
 SCRIPT="scripts/windows/setup-golden-image.sh"
 RC=0
 

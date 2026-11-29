@@ -266,40 +266,44 @@ The validation checkup supports optional Windows VM testing. There are two optio
 
 **Note:** Both options below require **internet access** (connected cluster). For disconnected environments, provide your own pre-built Windows golden image (BYOI) with SSH and guest agent pre-installed. See [`disconnected/README.md`](disconnected/README.md) for details.
 
-#### Option 1: Customer-Managed (Apply Manifest)
+#### Option 1: Customer-Managed (BYOI or explicit pipeline)
 
-A ready-to-use manifest is provided that creates a Windows Server 2022 golden image from scratch using a Tekton pipeline. It includes namespace, RBAC, sysprep configuration, and a PipelineRun — single `oc apply`, full automation.
+**Safe default:** [`manifests/windows/golden-image.yaml`](manifests/windows/golden-image.yaml) only prepares the namespace, clone RBAC, and DataSource. Applying it does **not** accept the Microsoft EULA and does **not** start an ISO installation.
 
-**Prerequisites:**
-- **OpenShift Pipelines operator** must be installed
-- **cluster-admin** access (for privileged SCC assignment)
-- **Internet access** to download the Windows ISO and fetch the pipeline from Artifact Hub
-- **Sufficient storage** (~64GB recommended for the Windows image)
+The Windows test fixture requires both:
+- DataSource `win2k22` Ready in `validation-os-images`
+- DataVolume `win2k22` in phase `Succeeded`
 
-**Setup:**
+**1a — Bring your own image (recommended for customer-managed):**
 
-1. Apply the manifest:
+1. Apply the BYOI manifest and uncomment Method 2 (or otherwise create DV `win2k22`):
 ```bash
 oc apply -f manifests/windows/golden-image.yaml
 ```
-2. Wait for the pipeline to complete (~1-2 hours):
+2. Wait until DV is Succeeded and DataSource is Ready:
 ```bash
-oc get pipelinerun -n validation-os-images -w
+oc get dv win2k22 -n validation-os-images -o jsonpath='{.status.phase}{"\n"}'
+oc get datasource win2k22 -n validation-os-images -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}{"\n"}'
 ```
-3. Verify the DataSource is Ready:
+3. Run the tool normally (no `ACCEPT_WINDOWS_EULA` needed). Your resources are not deleted after tests.
+
+**1b — Install from ISO via Tekton (explicit EULA):**
+
+Use [`manifests/windows/golden-image-pipeline.yaml`](manifests/windows/golden-image-pipeline.yaml) only when you intentionally accept the Microsoft EULA.
+
+1. Apply the BYOI base manifest (namespace / RBAC / DataSource).
+2. Edit the pipeline manifest: set `acceptEula` to `"true"`.
+3. Grant temporary privileges, apply the pipeline manifest, wait for the MSI server and PipelineRun (see comments in that file).
+4. Annotate the PVC (`cdi.kubevirt.io/storage.populatedFor=win2k22`) and wait for DV Succeeded.
+5. Revoke privileges (do not leave privileged pipeline SA grants in place):
 ```bash
-oc get datasource win2k22 -n validation-os-images -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+./manifests/windows/revoke-pipeline-privileges.sh
 ```
-4. Run the tool normally (no `ACCEPT_WINDOWS_EULA` needed):
+6. Verify SSH before treating the image as usable:
 ```bash
-podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} ${OCP_VIRT_VALIDATION_IMAGE} generate | oc apply -f -
+STORAGE_CLASS=<your-storage-class> ./manifests/windows/verify-golden-image-ssh.sh
 ```
-
-The tool detects the existing DataSource and runs Windows tests automatically. After tests complete, **nothing is deleted** — your resources remain for future runs.
-
-The manifest also includes a commented-out alternative (Method 2) for users who already have a prepared Windows image and want to import via HTTP, registry, or upload.
-
-See [`manifests/windows/golden-image.yaml`](manifests/windows/golden-image.yaml) for full details and image requirements.
+7. Run the tool normally (no `ACCEPT_WINDOWS_EULA` needed).
 
 #### Option 2: Automated (Tool Creates Everything)
 

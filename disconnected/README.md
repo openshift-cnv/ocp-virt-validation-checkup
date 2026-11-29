@@ -370,17 +370,20 @@ oc create namespace validation-os-images
 oc label namespace validation-os-images pod-security.kubernetes.io/enforce=privileged
 ```
 
-3. Edit `manifests/windows/golden-image.yaml`: comment out the Method 1 (Tekton pipeline) section and uncomment the Method 2 DataVolume section. Set the source to your image location — the manifest documents all supported import options (HTTP URL, container registry, PVC clone, or `virtctl image-upload`). Then apply it:
+3. Edit `manifests/windows/golden-image.yaml`: uncomment the Method 2 DataVolume section and set the source to your image location (HTTP URL, container registry, PVC clone, or `virtctl image-upload`). Then apply it:
 ```bash
 oc apply -f manifests/windows/golden-image.yaml
 ```
+Do **not** apply `manifests/windows/golden-image-pipeline.yaml` on disconnected clusters.
 
-4. Verify the DataSource is Ready:
+4. Verify the DataVolume is Succeeded and the DataSource is Ready:
 ```bash
+oc get dv win2k22 -n validation-os-images -o jsonpath='{.status.phase}'
+# Should print: Succeeded
 oc get datasource win2k22 -n validation-os-images -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
 # Should print: True
 ```
 
-6. Run the validation tool **without** `ACCEPT_WINDOWS_EULA`. The tool detects the existing DataSource and runs Windows tests automatically.
+5. Run the validation tool **without** `ACCEPT_WINDOWS_EULA`. The tool detects the existing DataSource and runs Windows tests automatically.
 
 **Important:** Do **not** set `ACCEPT_WINDOWS_EULA=true` on disconnected clusters. The tool-managed path requires internet access; it detects the missing hub resolver and skips Windows tests gracefully, but other pipeline failures (ISO download, timeout, SSH verification) will abort the entire validation run.

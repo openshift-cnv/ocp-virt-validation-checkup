@@ -47,7 +47,17 @@ PIPELINE_VERSION="${TEKTON_PIPELINE_VERSION:->=v4.21.0}"
 DEFAULT_INSTANCE_TYPE="u1.large"
 INSTANCE_TYPE="${WIN_INSTANCE_TYPE:-${DEFAULT_INSTANCE_TYPE}}"
 
-AUTOUNATTEND_CM_NAME="${GOLDEN_IMAGE_NAME}-autounattend"
+# Per-run ConfigMap name — never reuse/delete a fixed customer or prior-run name.
+AUTOUNATTEND_CM_NAME="${GOLDEN_IMAGE_NAME}-autounattend-$(date +%s)-$$"
+AUTOUNATTEND_CM_UID=""
+CREATED_AUTOUNATTEND_CM=false
+CREATED_PIPELINE_SA=false
+CREATED_MSI_SERVER=false
+CREATED_NAMESPACE=false
+
+# Finite deadline for individual oc calls inside long poll loops so a stuck
+# apiserver cannot wedge setup past the overall PipelineRun timeout.
+readonly OC_REQUEST_TIMEOUT="${OC_REQUEST_TIMEOUT:-30s}"
 
 # OpenSSH MSI file server (serves the MSI over HTTP inside the cluster so the
 # Windows VM doesn't need external HTTPS connectivity during first boot).
@@ -56,41 +66,197 @@ OPENSSH_MSI_FILENAME="OpenSSH-Win64-v10.0.0.0.msi"
 # MSI installers are Preview-only (stable releases ship .zip archives only).
 # To update: download the new MSI, run (Get-FileHash <file> -Algorithm SHA256).Hash.ToLower(),
 # then update OPENSSH_MSI_URL, OPENSSH_MSI_FILENAME and OPENSSH_MSI_HASH here AND
-# the matching literals in manifests/windows/golden-image.yaml atomically.
+# the matching literals in manifests/windows/golden-image-pipeline.yaml atomically.
 OPENSSH_MSI_HASH="ddec9c53864280759cf9f74791cefd387100e3946aa849a1c138a4ed1b96b7d9"
 OPENSSH_MSI_SERVER_NAME="openssh-msi-server"
 
 # --- Helper Functions ---
 
-cleanup_pipeline_sa() {
-  if [ "${CREATED_PIPELINE_SA}" == "true" ]; then
-    # Don't delete SA if pipeline is still running — it needs the SA to complete
-    if [ -n "${PIPELINE_RUN_NAME:-}" ]; then
-      local pr_status
-      pr_status=$(oc get pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
-        -o jsonpath='{.status.conditions[0].reason}' 2>/dev/null || echo "")
-      if [ "${pr_status}" == "Running" ] || [ "${pr_status}" == "ResolvingTaskRef" ]; then
-        echo "Pipeline still running — skipping SA cleanup to avoid disruption."
-        return
-      fi
-    fi
-    echo "Cleaning up pipeline service account permissions..."
-    oc adm policy remove-scc-from-user privileged -z pipeline -n "${GOLDEN_IMAGE_NAMESPACE}" 2>/dev/null || true
-    oc adm policy remove-role-from-user edit -z pipeline -n "${GOLDEN_IMAGE_NAMESPACE}" 2>/dev/null || true
-    local SA_LABEL
-    SA_LABEL=$(oc get sa pipeline -n "${GOLDEN_IMAGE_NAMESPACE}" -o jsonpath='{.metadata.labels.app}' 2>/dev/null || echo "")
-    if [ "${SA_LABEL}" == "ocp-virt-validation" ]; then
-      oc delete serviceaccount pipeline -n "${GOLDEN_IMAGE_NAMESPACE}" 2>/dev/null || true
-    fi
+# Log a Windows ISO URL without leaking signed query strings or embedded creds.
+sanitize_url_for_log() {
+  local url="$1"
+  if [ -z "${url}" ]; then
+    echo "<empty>"
+    return
+  fi
+  # Strip userinfo, query, and fragment; keep scheme://host/path only.
+  local sanitized
+  sanitized=$(printf '%s' "${url}" | sed -E 's#^(https?://)([^/@]+@)#\1#; s#[?#].*$##')
+  if [ "${sanitized}" == "${url}" ] && [[ "${url}" != *"?"* && "${url}" != *"@"* ]]; then
+    echo "${sanitized}"
+  else
+    echo "${sanitized} <redacted>"
   fi
 }
 
+write_windows_setup_state() {
+  # Persist ownership so entrypoint EXIT cleanup deletes the whole namespace only
+  # when this invocation created it (selective otherwise).
+  if [ -z "${RESULTS_DIR:-}" ]; then
+    return
+  fi
+  mkdir -p "${RESULTS_DIR}"
+  cat > "${RESULTS_DIR}/.windows_setup_state" <<STATE_EOF
+CREATED_GOLDEN_NAMESPACE=${CREATED_NAMESPACE}
+GOLDEN_IMAGE_NAMESPACE=${GOLDEN_IMAGE_NAMESPACE}
+STATE_EOF
+}
+
+cleanup_pipeline_sa() {
+  if [ "${CREATED_PIPELINE_SA}" != "true" ]; then
+    return
+  fi
+  # Skip revoke only when the PipelineRun still exists and is in progress.
+  # Empty status from NotFound / API failure must not leave privileged grants.
+  if [ -n "${PIPELINE_RUN_NAME:-}" ]; then
+    local attempt
+    local pr_exists=false
+    local pr_cond_status=""
+    local query_ok=false
+    for attempt in 1 2 3; do
+      local get_err
+      get_err=$(oc get pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+        --request-timeout="${OC_REQUEST_TIMEOUT}" -o name 2>&1) && {
+        pr_exists=true
+        pr_cond_status=$(oc get pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+          --request-timeout="${OC_REQUEST_TIMEOUT}" \
+          -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}' 2>/dev/null || echo "")
+        query_ok=true
+        break
+      }
+      if echo "${get_err}" | grep -qiE 'not found|NotFound'; then
+        pr_exists=false
+        query_ok=true
+        break
+      fi
+      [ "${attempt}" -lt 3 ] && sleep 2
+    done
+    if [ "${pr_exists}" == "true" ] && [ "${query_ok}" == "true" ]; then
+      if [ -z "${pr_cond_status}" ] || [ "${pr_cond_status}" == "Unknown" ]; then
+        echo "Pipeline still running — skipping SA cleanup to avoid disruption."
+        return
+      fi
+    elif [ "${query_ok}" != "true" ]; then
+      echo "WARNING: Could not confirm PipelineRun status after retries; revoking pipeline SA privileges anyway."
+      echo "  Manual fallback if needed: oc adm policy remove-scc-from-user privileged -z pipeline -n ${GOLDEN_IMAGE_NAMESPACE}"
+    fi
+  fi
+  echo "Cleaning up pipeline service account permissions..."
+  oc adm policy remove-scc-from-user privileged -z pipeline -n "${GOLDEN_IMAGE_NAMESPACE}" 2>/dev/null || true
+  oc adm policy remove-role-from-user edit -z pipeline -n "${GOLDEN_IMAGE_NAMESPACE}" 2>/dev/null || true
+  local SA_LABEL
+  SA_LABEL=$(oc get sa pipeline -n "${GOLDEN_IMAGE_NAMESPACE}" \
+    --request-timeout="${OC_REQUEST_TIMEOUT}" \
+    -o jsonpath='{.metadata.labels.app}' 2>/dev/null || echo "")
+  if [ "${SA_LABEL}" == "ocp-virt-validation" ]; then
+    oc delete serviceaccount pipeline -n "${GOLDEN_IMAGE_NAMESPACE}" 2>/dev/null || true
+  fi
+}
+
+# Delete a failed/aborted PipelineRun and its fixed-name storage before retrying.
+# Returns 0 when the PipelineRun is positively NotFound and storage is cleared; 1 otherwise.
+# A generic oc-get failure (timeout/auth) is NOT treated as deletion — do not touch disks then.
+cleanup_failed_pipelinerun_for_retry() {
+  local prn="$1"
+  echo "Deleting PipelineRun ${prn} before retry..."
+  oc delete pipelinerun "${prn}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+    --ignore-not-found --wait=true --timeout=60s \
+    --request-timeout="${OC_REQUEST_TIMEOUT}" || true
+  local pr_confirmed_gone=false
+  local check_attempt
+  for check_attempt in 1 2 3; do
+    local get_err=""
+    if get_err=$(oc get pipelinerun "${prn}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+        --request-timeout="${OC_REQUEST_TIMEOUT}" -o name 2>&1); then
+      # Still present
+      :
+    elif echo "${get_err}" | grep -qiE 'not found|NotFound'; then
+      pr_confirmed_gone=true
+      break
+    else
+      echo "ERROR: Could not confirm PipelineRun ${prn} deletion (lookup failed: ${get_err})."
+      echo "Aborting retry without deleting ISO/root disks — they may still be in use."
+      return 1
+    fi
+    [ "${check_attempt}" -lt 3 ] && sleep 10
+  done
+  if [ "${pr_confirmed_gone}" != "true" ]; then
+    echo "ERROR: PipelineRun ${prn} still exists after deletion. Aborting retry to avoid overlapping storage."
+    return 1
+  fi
+  echo "Cleaning up incomplete ISO/root disks from the failed attempt..."
+  oc delete dv "${GOLDEN_IMAGE_NAME}-iso" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+    --ignore-not-found --wait=true --timeout=60s --request-timeout="${OC_REQUEST_TIMEOUT}" || true
+  oc delete dv "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+    --ignore-not-found --wait=true --timeout=60s --request-timeout="${OC_REQUEST_TIMEOUT}" || true
+  oc delete pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+    --ignore-not-found --wait=true --timeout=60s --request-timeout="${OC_REQUEST_TIMEOUT}" || true
+
+  # Confirm fixed-name storage is gone before the next attempt.
+  local leftover
+  for leftover in \
+      "dv/${GOLDEN_IMAGE_NAME}-iso" \
+      "dv/${GOLDEN_IMAGE_NAME}" \
+      "pvc/${GOLDEN_IMAGE_NAME}"; do
+    local kind="${leftover%%/*}"
+    local obj="${leftover#*/}"
+    local leftover_err=""
+    if leftover_err=$(oc get "${kind}" "${obj}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+        --request-timeout="${OC_REQUEST_TIMEOUT}" -o name 2>&1); then
+      echo "ERROR: ${leftover} still exists after cleanup. Aborting retry."
+      return 1
+    elif ! echo "${leftover_err}" | grep -qiE 'not found|NotFound'; then
+      echo "ERROR: Could not confirm ${leftover} deletion (${leftover_err}). Aborting retry."
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Capacity for a verify-clone DataVolume: at least the source PVC request/capacity.
+golden_image_clone_size() {
+  local size
+  size=$(oc get pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+    --request-timeout="${OC_REQUEST_TIMEOUT}" \
+    -o jsonpath='{.status.capacity.storage}' 2>/dev/null || echo "")
+  if [ -z "${size}" ]; then
+    size=$(oc get pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+      --request-timeout="${OC_REQUEST_TIMEOUT}" \
+      -o jsonpath='{.spec.resources.requests.storage}' 2>/dev/null || echo "")
+  fi
+  if [ -z "${size}" ]; then
+    size="60Gi"
+  fi
+  echo "${size}"
+}
+
 cleanup_autounattend_cm() {
-  oc delete configmap "${AUTOUNATTEND_CM_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" 2>/dev/null || true
+  # Only delete the ConfigMap this run created — never remove a customer's BYOI file
+  # or another run's object (UID precondition).
+  if [ "${CREATED_AUTOUNATTEND_CM}" != "true" ]; then
+    return
+  fi
+  if [ -n "${AUTOUNATTEND_CM_UID}" ]; then
+    local current_uid
+    current_uid=$(oc get configmap "${AUTOUNATTEND_CM_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+      --request-timeout="${OC_REQUEST_TIMEOUT}" \
+      -o jsonpath='{.metadata.uid}' 2>/dev/null || echo "")
+    if [ -z "${current_uid}" ] || [ "${current_uid}" != "${AUTOUNATTEND_CM_UID}" ]; then
+      echo "Autounattend ConfigMap identity changed or missing — skipping delete."
+      return
+    fi
+  fi
+  oc delete configmap "${AUTOUNATTEND_CM_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+    --ignore-not-found 2>/dev/null || true
 }
 
 cleanup_namespace() {
-  cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}"
+  if [ "${CREATED_NAMESPACE}" == "true" ]; then
+    cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}"
+  else
+    echo "Namespace was not created by this run — cleaning up labeled resources only."
+    cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}" selective
+  fi
 }
 
 # Deletes MSI server resources we created. Requires either CREATED_MSI_SERVER=true
@@ -259,12 +425,29 @@ SVCEOF
 }
 
 verify_ssh_on_golden_image() {
-  local test_vm_name="win-ssh-verify-$$"
+  local test_vm_name="win-ssh-verify-$(date +%s)-${RANDOM}"
   local test_dv_name="${test_vm_name}-dv"
-  trap 'echo "Cleaning up test VM..."; oc delete vm "${test_vm_name}" -n "${GOLDEN_IMAGE_NAMESPACE}" --wait=false 2>/dev/null || true' RETURN
-  echo "Booting test VM '${test_vm_name}' from golden image to verify SSH..."
+  local test_vm_uid=""
+  local clone_size
+  clone_size=$(golden_image_clone_size)
+  cleanup_verify_vm() {
+    if [ -z "${test_vm_uid}" ]; then
+      return
+    fi
+    local current_uid
+    current_uid=$(oc get vm "${test_vm_name}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+      --request-timeout="${OC_REQUEST_TIMEOUT}" \
+      -o jsonpath='{.metadata.uid}' 2>/dev/null || echo "")
+    if [ -n "${current_uid}" ] && [ "${current_uid}" == "${test_vm_uid}" ]; then
+      echo "Cleaning up test VM..."
+      oc delete vm "${test_vm_name}" -n "${GOLDEN_IMAGE_NAMESPACE}" --wait=false 2>/dev/null || true
+    fi
+  }
+  trap cleanup_verify_vm RETURN
+  echo "Booting test VM '${test_vm_name}' from golden image to verify SSH (clone size ${clone_size})..."
 
-  oc apply -n "${GOLDEN_IMAGE_NAMESPACE}" -f - <<VMEOF
+  # Capture UID from create output so cleanup works even if a later get fails.
+  test_vm_uid=$(oc create -n "${GOLDEN_IMAGE_NAMESPACE}" -o jsonpath='{.metadata.uid}' -f - <<VMEOF
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
 metadata:
@@ -315,8 +498,19 @@ spec:
           accessModes: ["ReadWriteOnce"]
           resources:
             requests:
-              storage: 20Gi
+              storage: ${clone_size}
 VMEOF
+) || {
+    echo "ERROR: Failed to create SSH verification VM"
+    test_vm_uid=""
+    return 1
+  }
+  if [ -z "${test_vm_uid}" ]; then
+    echo "ERROR: Create succeeded but returned empty UID for verification VM '${test_vm_name}'"
+    # Best-effort delete by name — we know create returned success for this unique name.
+    oc delete vm "${test_vm_name}" -n "${GOLDEN_IMAGE_NAMESPACE}" --wait=false 2>/dev/null || true
+    return 1
+  fi
 
   local dv_timeout=1200
   local dv_elapsed=0
@@ -375,8 +569,9 @@ VMEOF
   local lp_attempt
   for lp_attempt in 1 2 3; do
     launcher_pod=$(oc get pods -n "${GOLDEN_IMAGE_NAMESPACE}" \
-      -l "kubevirt.io=virt-launcher" --no-headers 2>/dev/null \
-      | grep "${test_vm_name}" | awk '{print $1}' | head -1)
+      -l "vm.kubevirt.io/name=${test_vm_name}" \
+      --request-timeout="${OC_REQUEST_TIMEOUT}" \
+      -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
     [ -n "${launcher_pod}" ] && break
     echo "  Waiting for launcher pod (attempt ${lp_attempt}/3)..."
     sleep 5
@@ -515,28 +710,35 @@ EOF
   echo "${output}" | cut -d/ -f2
 }
 
-# Query pipelinerun status with transient error handling
-# Returns 0 on success (status in stdout)
-# Returns 1 on failed query (Unknown — transient API error after retries)
-get_pipelinerun_status() {
+# Query PipelineRun Succeeded condition with transient error handling.
+# Prints "COND_STATUS|REASON" on stdout (COND_STATUS is True/False/Unknown/Pending).
+# Returns 0 when the API query succeeded, 1 after exhausted transient failures
+# (prints "QUERY_ERROR|Unknown").
+get_pipelinerun_condition() {
   local prn=$1
   local max_retries=3
   local retry=0
   local backoff=2
 
   while [ ${retry} -lt ${max_retries} ]; do
-    local status_output
+    local cond_output
     local exit_code
-    status_output=$(oc get pipelinerun "${prn}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
-      -o jsonpath='{.status.conditions[0].reason}' 2>/dev/null)
+    cond_output=$(oc get pipelinerun "${prn}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+      --request-timeout="${OC_REQUEST_TIMEOUT}" \
+      -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}{"|"}{.status.conditions[?(@.type=="Succeeded")].reason}' \
+      2>/dev/null)
     exit_code=$?
 
     if [ ${exit_code} -eq 0 ]; then
-      # Query succeeded; return the reason (even if empty — that's "Pending")
-      if [ -n "${status_output}" ]; then
-        echo "${status_output}"
+      # Empty condition → not reconciled yet
+      if [ -z "${cond_output}" ] || [ "${cond_output}" == "|" ]; then
+        echo "Pending|"
       else
-        echo "Pending"
+        # Ensure we always have a STATUS|REASON shape
+        case "${cond_output}" in
+          *"|"*) echo "${cond_output}" ;;
+          *) echo "${cond_output}|" ;;
+        esac
       fi
       return 0
     fi
@@ -549,7 +751,7 @@ get_pipelinerun_status() {
     fi
   done
 
-  echo "Unknown"
+  echo "QUERY_ERROR|Unknown"
   return 1
 }
 
@@ -559,29 +761,44 @@ wait_for_pipelinerun() {
   local timeout=$3
   local attempt=$4
 
-  local ELAPSED=0
   local POLL_INTERVAL=60
   local CONSECUTIVE_ERROR_DURATION=0
+  local START_TS
+  START_TS=$(date +%s)
 
-  while [ ${ELAPSED} -lt ${timeout} ]; do
-    local STATUS
-    STATUS=$(get_pipelinerun_status "${prn}") || true
+  while true; do
+    local NOW_TS ELAPSED
+    NOW_TS=$(date +%s)
+    ELAPSED=$((NOW_TS - START_TS))
+    if [ ${ELAPSED} -ge ${timeout} ]; then
+      break
+    fi
 
-    case "${STATUS}" in
-      "Succeeded")
-        echo "Pipeline completed successfully!"
+    local COND_RAW COND_STATUS COND_REASON
+    COND_RAW=$(get_pipelinerun_condition "${prn}") || true
+    COND_STATUS="${COND_RAW%%|*}"
+    COND_REASON="${COND_RAW#*|}"
+
+    case "${COND_STATUS}" in
+      "True")
+        echo "Pipeline completed successfully! (reason: ${COND_REASON:-Succeeded})"
         return 0
         ;;
-      "CouldntGetPipeline"|"CouldntGetTask")
-        echo "WARNING: Artifact Hub resolver failed (status: ${STATUS}) on attempt ${attempt}/${max_attempts}."
-        return 1
+      "False")
+        case "${COND_REASON}" in
+          "CouldntGetPipeline"|"CouldntGetTask")
+            echo "WARNING: Artifact Hub resolver failed (reason: ${COND_REASON}) on attempt ${attempt}/${max_attempts}."
+            return 1
+            ;;
+          *)
+            echo "ERROR: Pipeline failed with terminal condition False (reason: ${COND_REASON:-unknown})"
+            oc get pipelinerun "${prn}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+              --request-timeout="${OC_REQUEST_TIMEOUT}" -o yaml 2>/dev/null | tail -50 || true
+            return 2
+            ;;
+        esac
         ;;
-      "Failed"|"PipelineRunTimeout"|"TaskRunCancelled")
-        echo "ERROR: Pipeline failed with status: ${STATUS}"
-        oc get pipelinerun "${prn}" -n "${GOLDEN_IMAGE_NAMESPACE}" -o yaml 2>/dev/null | tail -50
-        return 2
-        ;;
-      "Unknown")
+      "QUERY_ERROR")
         CONSECUTIVE_ERROR_DURATION=$((CONSECUTIVE_ERROR_DURATION + POLL_INTERVAL))
         echo "[${ELAPSED}s] Status: Unable to query (transient API error, ${CONSECUTIVE_ERROR_DURATION}s consecutive)"
         if [ ${CONSECUTIVE_ERROR_DURATION} -gt 300 ]; then
@@ -589,24 +806,18 @@ wait_for_pipelinerun() {
           return 3
         fi
         ;;
-      "Pending")
-        CONSECUTIVE_ERROR_DURATION=0
-        local CURRENT_TASK
-        CURRENT_TASK=$(oc get pipelinerun "${prn}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
-          -o jsonpath='{.status.childReferences[-1].name}' 2>/dev/null || echo "starting")
-        echo "[${ELAPSED}s] Status: Pending (reason not yet set), Current: ${CURRENT_TASK}"
-        ;;
       *)
+        # Pending / Unknown / in-progress reasons — keep polling
         CONSECUTIVE_ERROR_DURATION=0
         local CURRENT_TASK
         CURRENT_TASK=$(oc get pipelinerun "${prn}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+          --request-timeout="${OC_REQUEST_TIMEOUT}" \
           -o jsonpath='{.status.childReferences[-1].name}' 2>/dev/null || echo "starting")
-        echo "[${ELAPSED}s] Status: ${STATUS}, Current: ${CURRENT_TASK}"
+        echo "[${ELAPSED}s] Status: ${COND_STATUS:-Pending} (reason: ${COND_REASON:-n/a}), Current: ${CURRENT_TASK}"
         ;;
     esac
 
     sleep ${POLL_INTERVAL}
-    ELAPSED=$((ELAPSED + POLL_INTERVAL))
   done
 
   echo "ERROR: Timeout waiting for Windows installation (${timeout}s exceeded)"
@@ -632,7 +843,11 @@ run_pipeline() {
   fi
 
   echo "Using storage class: ${STORAGE_CLASS}"
-  echo "Using Windows ISO URL: ${WIN_IMAGE_URL}"
+  if [ -n "${WIN_IMAGE_DOWNLOAD_URL:-}" ]; then
+    echo "Using Windows ISO URL: $(sanitize_url_for_log "${WIN_IMAGE_URL}") (custom)"
+  else
+    echo "Using Windows ISO URL: default Microsoft evaluation ISO"
+  fi
   echo "Using instance type: ${INSTANCE_TYPE}"
 
   if ! start_msi_file_server; then
@@ -674,10 +889,9 @@ run_pipeline() {
     echo "Created PipelineRun: ${PIPELINE_RUN_NAME}"
     echo "Waiting for Windows installation to complete (this may take up to 3 hours)..."
 
+    # Capture wait status without `if !` — negation would force $? to 0.
     local WAIT_STATUS=0
-    if ! wait_for_pipelinerun "${PIPELINE_RUN_NAME}" "${MAX_HUB_ATTEMPTS}" "${TIMEOUT_SECONDS}" "${attempt}"; then
-      WAIT_STATUS=$?
-    fi
+    wait_for_pipelinerun "${PIPELINE_RUN_NAME}" "${MAX_HUB_ATTEMPTS}" "${TIMEOUT_SECONDS}" "${attempt}" || WAIT_STATUS=$?
 
     case ${WAIT_STATUS} in
       0)
@@ -687,8 +901,9 @@ run_pipeline() {
       1)
         # Artifact Hub resolver failed, retry if attempts remain
         if [ "${attempt}" -lt "${MAX_HUB_ATTEMPTS}" ]; then
-          echo "Deleting PipelineRun ${PIPELINE_RUN_NAME} and retrying in ${HUB_BACKOFF_SECONDS}s..."
-          oc delete pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" --ignore-not-found --wait=true --timeout=60s || true
+          if ! cleanup_failed_pipelinerun_for_retry "${PIPELINE_RUN_NAME}"; then
+            exit 1
+          fi
           sleep ${HUB_BACKOFF_SECONDS}
           continue
         fi
@@ -708,8 +923,9 @@ run_pipeline() {
       3)
         # Persistent API connectivity issue (transient), retry if attempts remain
         if [ "${attempt}" -lt "${MAX_HUB_ATTEMPTS}" ]; then
-          echo "Deleting PipelineRun ${PIPELINE_RUN_NAME} and retrying in ${HUB_BACKOFF_SECONDS}s..."
-          oc delete pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" --ignore-not-found --wait=true --timeout=60s || true
+          if ! cleanup_failed_pipelinerun_for_retry "${PIPELINE_RUN_NAME}"; then
+            exit 1
+          fi
           sleep ${HUB_BACKOFF_SECONDS}
           continue
         fi
@@ -719,24 +935,9 @@ run_pipeline() {
         # Installation timeout (permanent failure for this attempt)
         if [ "${attempt}" -lt "${MAX_HUB_ATTEMPTS}" ]; then
           echo "Windows installation timed out on attempt ${attempt}/${MAX_HUB_ATTEMPTS}. Cleaning up resources and retrying..."
-          oc delete pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" --ignore-not-found --wait=true --timeout=60s || true
-          # Confirm PipelineRun is gone before deleting its storage to avoid removing active installation
-          local pr_confirmed_gone=false
-          for check_attempt in 1 2 3; do
-            if ! oc get pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" &>/dev/null; then
-              pr_confirmed_gone=true
-              break
-            fi
-            [ "${check_attempt}" -lt 3 ] && sleep 10
-          done
-          if [ "${pr_confirmed_gone}" != "true" ]; then
-            echo "ERROR: PipelineRun ${PIPELINE_RUN_NAME} still exists after deletion. Aborting retry to avoid deleting active installation storage."
+          if ! cleanup_failed_pipelinerun_for_retry "${PIPELINE_RUN_NAME}"; then
             exit 1
           fi
-          # Clean up incomplete image disk from the failed attempt before retrying
-          oc delete dv "${GOLDEN_IMAGE_NAME}-iso" -n "${GOLDEN_IMAGE_NAMESPACE}" --ignore-not-found --wait=true --timeout=60s || true
-          oc delete dv "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" --ignore-not-found --wait=true --timeout=60s || true
-          oc delete pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" --ignore-not-found --wait=true --timeout=60s || true
           sleep ${HUB_BACKOFF_SECONDS}
           continue
         fi
@@ -757,26 +958,49 @@ run_pipeline() {
   fi
 
   # The pipeline fills the disk via a VM, so CDI never marks the DV as Succeeded
-  # (it stays PendingPopulation). Annotate the PVC to tell CDI it was populated,
-  # which causes CDI to transition the DV to Succeeded.
-  local DV_UID
-  DV_UID=$(oc get dv "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" -o jsonpath='{.metadata.uid}' 2>/dev/null || echo "")
-  if [ -n "${DV_UID}" ]; then
-    for attempt in 1 2 3; do
-      if oc annotate pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
-        "cdi.kubevirt.io/storage.populatedFor=${DV_UID}" --overwrite 2>/dev/null; then
-        break
-      fi
-      [ "${attempt}" -lt 3 ] && echo "WARNING: Failed to annotate PVC (attempt ${attempt}/3), retrying in 5s..." && sleep 5 || true
-    done
+  # (it stays PendingPopulation). Annotate the PVC with the DataVolume *name*
+  # (cdi.kubevirt.io/storage.populatedFor compares against the DV name, not UID).
+  local annotated=false
+  local attempt
+  for attempt in 1 2 3; do
+    if oc annotate pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+      --request-timeout="${OC_REQUEST_TIMEOUT}" \
+      "cdi.kubevirt.io/storage.populatedFor=${GOLDEN_IMAGE_NAME}" --overwrite 2>/dev/null; then
+      annotated=true
+      break
+    fi
+    [ "${attempt}" -lt 3 ] && echo "WARNING: Failed to annotate PVC (attempt ${attempt}/3), retrying in 5s..." && sleep 5 || true
+  done
+  if [ "${annotated}" != "true" ]; then
+    echo "ERROR: Failed to annotate PVC '${GOLDEN_IMAGE_NAME}' with storage.populatedFor=${GOLDEN_IMAGE_NAME} after 3 attempts"
+    exit 1
+  fi
+
+  echo "Waiting for DataVolume '${GOLDEN_IMAGE_NAME}' to reach Succeeded..."
+  local dv_phase=""
+  local dv_wait
+  for dv_wait in $(seq 1 60); do
+    dv_phase=$(oc get dv "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+      --request-timeout="${OC_REQUEST_TIMEOUT}" \
+      -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
+    if [ "${dv_phase}" == "Succeeded" ]; then
+      echo "DataVolume '${GOLDEN_IMAGE_NAME}' is Succeeded"
+      break
+    fi
+    echo "  DataVolume phase: ${dv_phase:-unknown} (attempt ${dv_wait}/60)"
+    sleep 10
+  done
+  if [ "${dv_phase}" != "Succeeded" ]; then
+    echo "ERROR: DataVolume '${GOLDEN_IMAGE_NAME}' did not reach Succeeded after annotation (phase: ${dv_phase:-unknown})"
+    exit 1
   fi
 }
 
 # NOTE: Keep autounattend.xml and post-update.ps1 in sync with
-# manifests/windows/golden-image.yaml (ConfigMap: win2k22-autounattend)
+# manifests/windows/golden-image-pipeline.yaml (ConfigMap data blocks)
 create_autounattend_configmap() {
-  echo "Creating custom autounattend ConfigMap for Windows Server 2022..."
-  oc delete configmap "${AUTOUNATTEND_CM_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" 2>/dev/null || true
+  echo "Creating custom autounattend ConfigMap '${AUTOUNATTEND_CM_NAME}' for Windows Server 2022..."
+  # Do not delete any pre-existing ConfigMap — this name is unique per run.
   oc create -n "${GOLDEN_IMAGE_NAMESPACE}" -f - <<EOF
 apiVersion: v1
 kind: ConfigMap
@@ -1084,6 +1308,17 @@ data:
       Stop-Computer -Force
     }
 EOF
+
+  AUTOUNATTEND_CM_UID=$(oc get configmap "${AUTOUNATTEND_CM_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+    --request-timeout="${OC_REQUEST_TIMEOUT}" \
+    -o jsonpath='{.metadata.uid}' 2>/dev/null || echo "")
+  if [ -z "${AUTOUNATTEND_CM_UID}" ]; then
+    echo "ERROR: Failed to read UID of autounattend ConfigMap '${AUTOUNATTEND_CM_NAME}'"
+    oc delete configmap "${AUTOUNATTEND_CM_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" --ignore-not-found 2>/dev/null || true
+    return 1
+  fi
+  CREATED_AUTOUNATTEND_CM=true
+  echo "Created autounattend ConfigMap '${AUTOUNATTEND_CM_NAME}' (uid=${AUTOUNATTEND_CM_UID})"
 }
 
 # --- Main Script ---
@@ -1091,17 +1326,39 @@ EOF
 echo "=== Windows Server 2022 Golden Image Setup ==="
 echo "Using golden image name: ${GOLDEN_IMAGE_NAME}"
 
-# BYOI path: if DataSource already exists and is Ready, nothing to do.
+# BYOI / reuse path: DataSource Ready.
 DS_READY=$(oc get datasource "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+  --request-timeout="${OC_REQUEST_TIMEOUT}" \
   -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "")
 if [ "${DS_READY}" == "True" ]; then
   DS_LABEL="$(oc get datasource "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+    --request-timeout="${OC_REQUEST_TIMEOUT}" \
     -o jsonpath='{.metadata.labels.app}' 2>/dev/null || true)"
   if [ "${DS_LABEL}" == "ocp-virt-validation" ]; then
     echo "DataSource '${GOLDEN_IMAGE_NAME}' already exists and is Ready (previous tool run)."
-  else
-    echo "DataSource '${GOLDEN_IMAGE_NAME}' already exists and is Ready (BYOI)."
+    echo "Skipping golden image setup — using existing image."
+    echo ""
+    echo "=== Windows Server 2022 Golden Image Ready ==="
+    echo "DataSource: ${GOLDEN_IMAGE_NAME} (namespace: ${GOLDEN_IMAGE_NAMESPACE})"
+    exit 0
   fi
+  # Retry DV lookup so a transient API miss is not treated as missing.
+  DV_PHASE=""
+  for _dv_attempt in 1 2 3; do
+    DV_PHASE=$(oc get dv "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+      --request-timeout="${OC_REQUEST_TIMEOUT}" \
+      -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
+    [ -n "${DV_PHASE}" ] && break
+    [ "${_dv_attempt}" -lt 3 ] && sleep 2
+  done
+  if [ "${DV_PHASE}" != "Succeeded" ]; then
+    echo "WARNING: BYOI DataSource '${GOLDEN_IMAGE_NAME}' is Ready but DataVolume is not Succeeded (phase: ${DV_PHASE:-missing})."
+    echo "The Windows test fixture requires a Succeeded DataVolume named '${GOLDEN_IMAGE_NAME}' in '${GOLDEN_IMAGE_NAMESPACE}'."
+    echo "Import or create that DataVolume (see manifests/windows/golden-image.yaml Method 2)."
+    echo "Skipping Windows tests only; other suites will continue."
+    exit ${EXIT_WINDOWS_SKIP}
+  fi
+  echo "DataSource '${GOLDEN_IMAGE_NAME}' already exists and is Ready (BYOI, DataVolume Succeeded)."
   echo "Skipping golden image setup — using existing image."
   echo ""
   echo "=== Windows Server 2022 Golden Image Ready ==="
@@ -1111,12 +1368,14 @@ fi
 
 # Tool-managed path: EULA required to download and create the image
 if [ "${ACCEPT_WINDOWS_EULA}" != "true" ]; then
-  echo "ACCEPT_WINDOWS_EULA is not set to 'true' and no existing DataSource found."
+  echo "ACCEPT_WINDOWS_EULA is not set to 'true' and no existing Ready DataSource found."
   echo "Skipping Windows golden image setup."
   echo ""
   echo "To enable Windows tests, either:"
   echo "  - Set ACCEPT_WINDOWS_EULA=true (tool will download and install Windows from Microsoft)"
-  echo "  - Apply the BYOI manifests: oc apply -f manifests/windows/golden-image.yaml"
+  echo "  - Provide a BYOI image: apply manifests/windows/golden-image.yaml (Method 2 DataVolume),"
+  echo "    ensure DataSource is Ready and DataVolume '${GOLDEN_IMAGE_NAME}' is Succeeded."
+  echo "    Do NOT apply manifests/windows/golden-image-pipeline.yaml unless you explicitly accept the EULA."
   exit 0
 fi
 
@@ -1124,8 +1383,6 @@ echo "Microsoft EULA accepted by user"
 
 # Set trap early so dump_windows_debug_info fires for real failures.
 # Exit ${EXIT_WINDOWS_SKIP} (prerequisite missing) is a routine skip — skip the dump.
-CREATED_PIPELINE_SA=false
-CREATED_MSI_SERVER=false
 trap 'exit_code=$?; [ $exit_code -ne 0 ] && [ $exit_code -ne '"${EXIT_WINDOWS_SKIP}"' ] && dump_windows_debug_info; cleanup_pipeline_sa; cleanup_autounattend_cm; cleanup_msi_server; if [ $exit_code -ne 0 ]; then cleanup_namespace; fi' EXIT
 
 echo "Checking if OpenShift Pipelines operator is installed..."
@@ -1149,6 +1406,7 @@ if ! oc get namespace "${GOLDEN_IMAGE_NAMESPACE}" &>/dev/null; then
   echo "Creating namespace ${GOLDEN_IMAGE_NAMESPACE}..."
   oc create namespace "${GOLDEN_IMAGE_NAMESPACE}"
   oc label namespace "${GOLDEN_IMAGE_NAMESPACE}" app=ocp-virt-validation --overwrite
+  CREATED_NAMESPACE=true
 else
   echo "Namespace ${GOLDEN_IMAGE_NAMESPACE} already exists"
   NS_LABEL=$(oc get namespace "${GOLDEN_IMAGE_NAMESPACE}" -o jsonpath='{.metadata.labels.app}' 2>/dev/null || echo "")
@@ -1162,6 +1420,7 @@ else
     exit 1
   fi
 fi
+write_windows_setup_state
 
 oc label namespace "${GOLDEN_IMAGE_NAMESPACE}" pod-security.kubernetes.io/enforce=privileged --overwrite
 
