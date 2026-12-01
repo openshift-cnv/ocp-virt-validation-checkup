@@ -381,6 +381,11 @@ oc get datasource win2k22 -n validation-os-images -o jsonpath='{.status.conditio
 # Should print: True
 ```
 
-6. Run the validation tool **without** `ACCEPT_WINDOWS_EULA`. The tool detects the existing DataSource and runs Windows tests automatically.
+5. Select Windows explicitly. BYOI alone does **not** enable Windows tests — include `tier2/windows` in `TEST_SUITES` (or use a list that already includes it):
+```bash
+podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} \
+    -e TEST_SUITES=compute,network,storage,ssp,tier2,tier2/windows \
+    ${OCP_VIRT_VALIDATION_IMAGE} generate | oc apply -f -
+```
 
-**Important:** Do **not** set `ACCEPT_WINDOWS_EULA=true` on disconnected clusters. The tool-managed path requires internet access; it detects the missing hub resolver and skips Windows tests gracefully, but other pipeline failures (ISO download, timeout, SSH verification) will abort the entire validation run.
+**Important:** Do **not** set `ACCEPT_WINDOWS_EULA=true` on disconnected clusters. That path requires internet access to download the ISO and fetch the Tekton pipeline from Artifact Hub. On disconnected clusters use BYOI + explicit `tier2/windows` instead.
